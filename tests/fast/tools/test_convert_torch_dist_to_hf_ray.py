@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -8,6 +9,119 @@ import pytest
 import safetensors.torch
 import torch
 import torch.distributed.checkpoint as dist_cp
+
+
+def test_managed_gpu_workers_use_ray_reservations(local_ray_converter, monkeypatch):
+    captured = local_ray_converter.conversion_worker_options(4, 0.5)
+    assert captured["num_cpus"] == 4 and captured["num_gpus"] == 0.5
+    assert "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES" not in captured["runtime_env"]["env_vars"]
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    local_ray_converter.configure_worker_visibility(0.5)
+    assert "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES" not in os.environ
+
+
+def test_masked_cuda_worker_uses_local_zero(local_ray_converter, monkeypatch):
+    selected = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "set_device", selected.append)
+    config = {"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized"}
+    for global_actor in (0, 1, 15, 31, 63):
+        assert local_ray_converter.initialize_worker_cuda_device(global_actor, config, "cuda") == 0
+    assert selected == [0] * 5
+
+
+def test_cpu_export_does_not_initialize_cuda(local_ray_converter, monkeypatch):
+    def unexpected_cuda():
+        raise AssertionError("CPU export touched CUDA")
+
+    monkeypatch.setattr(torch.cuda, "is_available", unexpected_cuda)
+    config = {"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized"}
+    assert local_ray_converter.initialize_worker_cuda_device(0, config, "cpu") is None
+    with pytest.raises(ValueError, match="CPU export supports"):
+        local_ray_converter.initialize_worker_cuda_device(0, {"quant_method": "fp8"}, "cpu")
+
+
+def test_native_embedded_checkpoint_exports_k3_mxfp4_on_cpu(local_ray_converter, tmp_path):
+    from miles.utils.mxfp4 import quantize_mxfp4
+
+    source = tmp_path / "native"
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    config = {
+        "model_type": "llama",
+        "vocab_size": 32,
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "mxfp4-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "weights": {
+                        "group_size": 32,
+                        "type": "float",
+                        "num_bits": 4,
+                        "scale_dtype": "torch.uint8",
+                        "symmetric": True,
+                    }
+                }
+            },
+        },
+    }
+    (reference / "config.json").write_text(json.dumps(config))
+    packed_prefix = "language_model.model.layers.2.block_sparse_moe.experts.0"
+    (reference / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    f"{packed_prefix}.w1.weight_packed": "original.safetensors",
+                    f"{packed_prefix}.w3.weight_packed": "original.safetensors",
+                }
+            }
+        )
+    )
+    expert = torch.arange(2 * 8 * 32, dtype=torch.float32).reshape(2, 8, 32).to(torch.bfloat16) / 128
+    router = torch.arange(64, dtype=torch.bfloat16).reshape(2, 32)
+    backend = argparse.Namespace(num_layers=3, num_experts=2, hf_checkpoint=None)
+    dist_cp.save(
+        {
+            "common_state/shard_0_1": [{"args": backend, "iteration": 159}],
+            "decoder.layers.2.mlp.experts.experts.linear_fc1.weight": expert,
+            "decoder.layers.2.mlp.router.weight": router,
+            "decoder.layers.0.self_attention.linear_attn.weight_layout_version": torch.tensor([1], dtype=torch.int32),
+        },
+        checkpoint_id=str(source),
+        planner=dist_cp.DefaultSavePlanner(flatten_state_dict=False),
+    )
+    output = tmp_path / "hf"
+    args = local_ray_converter.Args(
+        input_dir=str(source),
+        output_dir=str(output),
+        origin_hf_dir=str(reference),
+        model_name="kimi_k3",
+        force=False,
+        max_file_bytes=1024,
+        concurrency=1,
+        task_group_bytes=1024,
+        source_key_regex=None,
+        dry_run_plan=False,
+        progress=False,
+        progress_interval_seconds=1,
+        device="cpu",
+    )
+    local_ray_converter.convert_torch_dist_to_hf_ray(args)
+    index = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    tensors = {}
+    for shard in set(index.values()):
+        tensors.update(safetensors.torch.load_file(output / shard))
+    for projection, value in zip(["w1", "w3"], expert[0].chunk(2, dim=0), strict=True):
+        weight, scale = quantize_mxfp4(value, 32)
+        assert torch.equal(tensors[f"{packed_prefix}.{projection}.weight_packed"], weight)
+        assert torch.equal(tensors[f"{packed_prefix}.{projection}.weight_scale"], scale)
+    other_prefix = packed_prefix.replace("experts.0", "experts.1")
+    assert torch.equal(tensors[f"{other_prefix}.w1.weight"], expert[1, :4])
+    assert torch.equal(tensors[f"{other_prefix}.w3.weight"], expert[1, 4:])
+    assert torch.equal(tensors["language_model.model.layers.2.block_sparse_moe.gate.weight"], router)
+    assert not any("weight_layout_version" in key for key in tensors)
 
 
 @pytest.mark.parametrize("model_name", ["inkling", "qwen3"])

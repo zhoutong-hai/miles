@@ -1,10 +1,8 @@
 """Megatron implementations' shared base and factory for the backend-neutral
 HF weight iterator API."""
 
-import json
 import logging
 import math
-import os
 from abc import abstractmethod
 from argparse import Namespace
 from collections.abc import Iterator, Sequence
@@ -12,6 +10,9 @@ from collections.abc import Iterator, Sequence
 import torch
 import torch.distributed as dist
 
+from miles.backends.megatron_utils.megatron_to_hf.processors.quantizer_compressed_tensors import (
+    get_packed_weight_basenames,
+)
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase, WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
@@ -94,15 +95,6 @@ def get_hf_weight_iterator(
         model_name=model_name,
         quantization_config=quantization_config,
     )
-
-
-def get_packed_weight_basenames(hf_checkpoint: str) -> set[str]:
-    """Base names the checkpoint stores as compressed-tensors `weight_packed`; the quantizer
-    re-quantizes exactly these, since the published `ignore` list is written for loaders and
-    leaves out BF16 weights such as routers, residual projections and the vision tower."""
-    with open(os.path.join(hf_checkpoint, "model.safetensors.index.json")) as index_file:
-        names = json.load(index_file)["weight_map"]
-    return {n.removesuffix(".weight_packed") for n in names if n.endswith(".weight_packed")}
 
 
 def _count_full_adapter_tensors(

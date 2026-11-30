@@ -1,6 +1,8 @@
+import json
 import logging
 import math
 import re
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -16,6 +18,13 @@ logger = logging.getLogger(__name__)
 
 
 __all__ = ["quantize_params_compressed_tensors"]
+
+
+def get_packed_weight_basenames(hf_checkpoint):
+    """Use serialized packed keys; loader ignore rules omit some BF16 weights."""
+    with (Path(hf_checkpoint) / "model.safetensors.index.json").open() as stream:
+        names = json.load(stream)["weight_map"]
+    return {name.removesuffix(".weight_packed") for name in names if name.endswith(".weight_packed")}
 
 
 class WQLinear_GEMM(nn.Module):

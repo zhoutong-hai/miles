@@ -31,3 +31,17 @@ def test_fused_fc1_splits_gate_before_up():
     ]
     assert expert[0][1].tolist() == [[0, 1], [2, 3]]
     assert expert[1][1].tolist() == [[4, 5], [6, 7]]
+
+
+def test_training_layout_marker_is_not_an_hf_weight():
+    assert _convert("module.module.decoder.layers.0.self_attention.linear_attn.weight_layout_version", (1,)) == []
+
+
+def test_kda_norm_uses_hf_fp32_storage_without_changing_trained_values():
+    value = torch.tensor([0.125, 0.99609375, -1.015625], dtype=torch.bfloat16)
+    [(name, exported)] = convert_kimi_k3_to_hf(
+        SimpleNamespace(), "module.module.decoder.layers.0.self_attention.linear_attn.norm.weight", value
+    )
+    assert name == "language_model.model.layers.0.self_attn.o_norm.weight"
+    assert exported.dtype == torch.float32
+    assert torch.equal(exported.to(torch.bfloat16), value)

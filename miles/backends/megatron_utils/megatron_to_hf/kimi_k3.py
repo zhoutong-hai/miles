@@ -52,6 +52,11 @@ _LAYER_NAMES = {
 }
 
 
+def expert_weight_name(layer_idx, expert_idx, projection):
+    suffix = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[projection]
+    return f"{_PREFIX}.layers.{layer_idx}.block_sparse_moe.experts.{expert_idx}.{suffix}.weight"
+
+
 def convert_kimi_k3_to_hf(args, name, param):
     del args
 
@@ -63,18 +68,24 @@ def convert_kimi_k3_to_hf(args, name, param):
         raise ValueError(f"Unknown Kimi K3 parameter name: {name}")
     layer_idx, rest = match.groups()
     layer_prefix = f"{_PREFIX}.layers.{layer_idx}"
+    if rest == "self_attention.linear_attn.weight_layout_version":
+        # Megatron's persisted layout marker is not an HF model weight.
+        return []
+    if rest == "self_attention.linear_attn.norm.weight":
+        # The HF checkpoint stores this norm in FP32; widening preserves the
+        # trained BF16 values exactly and the serving loader's installed values.
+        return [(f"{layer_prefix}.self_attn.o_norm.weight", param.float())]
 
     expert_match = re.fullmatch(r"mlp\.experts\.(linear_fc[12])\.weight(\d+)", rest)
     if expert_match is not None:
         projection, expert_idx = expert_match.groups()
-        expert_prefix = f"{layer_prefix}.block_sparse_moe.experts.{expert_idx}"
         if projection == "linear_fc1":
             gate, up = param.chunk(2, dim=0)
             return [
-                (f"{expert_prefix}.w1.weight", gate),
-                (f"{expert_prefix}.w3.weight", up),
+                (expert_weight_name(layer_idx, expert_idx, "gate_proj"), gate),
+                (expert_weight_name(layer_idx, expert_idx, "up_proj"), up),
             ]
-        return [(f"{expert_prefix}.w2.weight", param)]
+        return [(expert_weight_name(layer_idx, expert_idx, "down_proj"), param)]
 
     if rest == "mlp.linear_fc1.weight":
         gate, up = param.chunk(2, dim=0)

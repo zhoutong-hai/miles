@@ -105,6 +105,10 @@ from typing_extensions import override
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from miles.backends.megatron_utils import megatron_to_hf as m2hf
+from miles.backends.megatron_utils.megatron_to_hf.kimi_k3 import expert_weight_name as kimi_expert_weight_name
+from miles.backends.megatron_utils.megatron_to_hf.processors.quantizer_compressed_tensors import (
+    get_packed_weight_basenames,
+)
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.utils.hf_utils.config import load_hf_config as _load_hf_config
 
@@ -143,6 +147,9 @@ class Args:
     moe_runner_backend: str | None = None
     moe_a2a_backend: str | None = None
     extra_high_precision_layers_megatron: list[str] | None = None
+    device: str = "auto"
+    worker_cpus: float = 0
+    worker_gpus: float = 0
 
 
 @dataclass(frozen=True)
@@ -207,6 +214,9 @@ class TaskResult:
     dcp_storage_bytes: int
     cuda_device_id: int | None
     ray_node_id: str
+    prepare_seconds: float = 0
+    quantize_seconds: float = 0
+    write_seconds: float = 0
 
 
 @dataclass(frozen=True)
@@ -567,7 +577,11 @@ def expert_source_name(source_key: str, expert_id: int) -> str:
     return "module.module." + source_key.replace(".experts.experts.", ".experts.") + str(expert_id)
 
 
-def hf_expert_weight_name(hf_prefix: str, layer_idx: int, expert_id: int, projection: str) -> str:
+def hf_expert_weight_name(
+    hf_prefix: str, layer_idx: int, expert_id: int, projection: str, model_name: str | None = None
+) -> str:
+    if model_name is not None and "kimi_k3" in model_name.lower():
+        return kimi_expert_weight_name(layer_idx, expert_id, projection)
     return f"{hf_prefix}model.layers.{layer_idx}.mlp.experts.{expert_id}.{projection}.weight"
 
 
@@ -583,6 +597,7 @@ def converted_moe_tensors_from_chunk(
     read_item: Any,
     tensor: torch.Tensor,
     tensor_size: torch.Size,
+    model_name: str | None = None,
 ) -> list[PreparedTensorGroup]:
     offsets = tuple(int(value) for value in read_item.storage_index.offset)
     lengths = tuple(int(value) for value in read_item.lengths)
@@ -600,7 +615,7 @@ def converted_moe_tensors_from_chunk(
                     source_name=expert_source_name(source_key, expert_id),
                     tensors=(
                         (
-                            hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "down_proj"),
+                            hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "down_proj", model_name),
                             contiguous_if_needed(tensor[local_expert_idx]),
                         ),
                     ),
@@ -618,22 +633,25 @@ def converted_moe_tensors_from_chunk(
             gate_weight, up_weight = expert_tensor.chunk(2, dim=0)
             named_tensors = (
                 (
-                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "gate_proj"),
+                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "gate_proj", model_name),
                     contiguous_if_needed(gate_weight),
                 ),
-                (hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "up_proj"), contiguous_if_needed(up_weight)),
+                (
+                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "up_proj", model_name),
+                    contiguous_if_needed(up_weight),
+                ),
             )
         elif second_dim_offset == 0 and second_dim_length == half_ffn:
             named_tensors = (
                 (
-                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "gate_proj"),
+                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "gate_proj", model_name),
                     contiguous_if_needed(expert_tensor),
                 ),
             )
         elif second_dim_offset == half_ffn and second_dim_length == half_ffn:
             named_tensors = (
                 (
-                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "up_proj"),
+                    hf_expert_weight_name(hf_prefix, layer_idx, expert_id, "up_proj", model_name),
                     contiguous_if_needed(expert_tensor),
                 ),
             )
@@ -652,6 +670,7 @@ def load_moe_block_direct(
     input_dir: str,
     block: MoeBlockSpec,
     metadata: dist_cp.metadata.Metadata,
+    model_name: str | None = None,
 ) -> DirectMoeLoadResult:
     md = metadata.state_dict_metadata[block.source_key]
     if not isinstance(md, dist_cp.metadata.TensorStorageMetadata):
@@ -689,6 +708,7 @@ def load_moe_block_direct(
                     read_item,
                     tensor,
                     md.size,
+                    model_name,
                 )
             )
 
@@ -964,13 +984,14 @@ def prepare_moe_block_task_tensors(
     task: TaskSpec,
     input_dir: str,
     metadata: dist_cp.metadata.Metadata,
+    model_name: str | None = None,
 ) -> PreparedTaskTensors:
     groups: list[PreparedTensorGroup] = []
     total_read_items = 0
     total_files = 0
     total_storage_bytes = 0
     for block in task.moe_blocks:
-        result = load_moe_block_direct(input_dir, block, metadata)
+        result = load_moe_block_direct(input_dir, block, metadata, model_name)
         groups.extend(result.tensor_groups)
         total_read_items += result.read_items
         total_files += result.files
@@ -1011,26 +1032,42 @@ def write_prepared_tensor_groups(
     quantization_config: dict[str, Any] | None,
     max_file_bytes: int,
     cuda_device_id: int | None,
+    timings: dict[str, float] | None = None,
 ) -> tuple[tuple[ShardManifest, ...], int]:
     current_tensors: dict[str, torch.Tensor] = {}
     current_size = 0
     shard_idx = 0
     shards: list[ShardManifest] = []
     total_size = 0
+    quantize_seconds = write_seconds = 0.0
 
     for group in groups:
         converted_named_tensors = group.tensors
         if quantization_config is not None:
+            started = time.perf_counter()
             if cuda_device_id is not None:
                 torch.cuda.set_device(cuda_device_id)
+            if conversion_args.device == "cuda":
+                converted_named_tensors = tuple(
+                    (name, value.to(device=f"cuda:{cuda_device_id}")) for name, value in converted_named_tensors
+                )
             converted_named_tensors = tuple(
                 m2hf.quantize_params(
                     conversion_args,
                     group.source_name,
                     list(converted_named_tensors),
                     quantization_config,
+                    packed_weight_basenames=(
+                        conversion_args.packed_weight_basenames
+                        if quantization_config["quant_method"] == "compressed-tensors"
+                        else None
+                    ),
                 )
             )
+            if conversion_args.device == "cuda":
+                converted_named_tensors = tuple((name, value.cpu()) for name, value in converted_named_tensors)
+            quantize_seconds += time.perf_counter() - started
+        started = time.perf_counter()
         shard_idx, current_size, added_size = append_to_shards(
             staging_dir,
             task_id,
@@ -1041,10 +1078,15 @@ def write_prepared_tensor_groups(
             max_file_bytes,
             shards,
         )
+        write_seconds += time.perf_counter() - started
         total_size += added_size
 
     if current_tensors:
+        started = time.perf_counter()
         shards.append(_flush_shard(staging_dir, task_id, shard_idx, current_tensors, current_size))
+        write_seconds += time.perf_counter() - started
+    if timings is not None:
+        timings.update(quantize_seconds=quantize_seconds, write_seconds=write_seconds)
     return tuple(shards), total_size
 
 
@@ -1054,7 +1096,16 @@ def assign_cuda_device_id(actor_id: int, device_count: int) -> int:
     return actor_id % device_count
 
 
-def initialize_worker_cuda_device(actor_id: int, quantization_config: dict[str, Any] | None) -> int | None:
+def initialize_worker_cuda_device(
+    actor_id: int, quantization_config: dict[str, Any] | None, device: str = "auto"
+) -> int | None:
+    if device == "cpu":
+        if quantization_config is not None and not (
+            quantization_config.get("quant_method") == "compressed-tensors"
+            and quantization_config.get("format") == "mxfp4-pack-quantized"
+        ):
+            raise ValueError("CPU export supports unquantized weights and compressed-tensors MXFP4 only")
+        return None
     if quantization_config is None:
         return None
     if not torch.cuda.is_available():
@@ -1078,7 +1129,7 @@ class ConversionWorker:
     ) -> None:
         self.actor_id = actor_id
         self.ray_node_id = ray.get_runtime_context().get_node_id()
-        self.cuda_device_id = initialize_worker_cuda_device(actor_id, quantization_config)
+        self.cuda_device_id = initialize_worker_cuda_device(actor_id, quantization_config, conversion_args.device)
         self.input_dir = input_dir
         self.staging_dir = staging_dir
         self.conversion_args = conversion_args
@@ -1090,8 +1141,9 @@ class ConversionWorker:
     def convert(self, task: TaskSpec) -> TaskResult:
         node = socket.gethostname()
         pid = os.getpid()
+        started = time.perf_counter()
         if task.moe_blocks:
-            prepared = prepare_moe_block_task_tensors(task, self.input_dir, self.metadata)
+            prepared = prepare_moe_block_task_tensors(task, self.input_dir, self.metadata, self.model_name)
         else:
             prepared = prepare_whole_source_task_tensors(
                 task,
@@ -1100,6 +1152,8 @@ class ConversionWorker:
                 self.model_name,
                 self.metadata,
             )
+        prepare_seconds = time.perf_counter() - started
+        timings: dict[str, float] = {}
         shards, total_size = write_prepared_tensor_groups(
             self.staging_dir,
             task.task_id,
@@ -1108,6 +1162,7 @@ class ConversionWorker:
             self.quantization_config,
             self.max_file_bytes,
             self.cuda_device_id,
+            timings=timings,
         )
         return TaskResult(
             task_id=task.task_id,
@@ -1124,12 +1179,34 @@ class ConversionWorker:
             dcp_storage_bytes=prepared.load_stats.storage_bytes,
             cuda_device_id=self.cuda_device_id,
             ray_node_id=self.ray_node_id,
+            prepare_seconds=prepare_seconds,
+            **timings,
+        )
+
+    def placement(self) -> dict[str, Any]:
+        return dict(
+            actor_id=self.actor_id,
+            node=socket.gethostname(),
+            pid=os.getpid(),
+            ray_node_id=self.ray_node_id,
+            cuda_device_id=self.cuda_device_id,
+            visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
+            device_count=torch.cuda.device_count(),
+            accelerator_ids=ray.get_runtime_context().get_accelerator_ids(),
         )
 
 
-def initialize_ray() -> None:
-    os.environ.setdefault("RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO", "0")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+def configure_worker_visibility(worker_gpus: float) -> None:
+    if worker_gpus:
+        os.environ.pop("RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO", None)
+        os.environ.pop("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", None)
+    else:
+        os.environ.setdefault("RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO", "0")
+        os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+
+
+def initialize_ray(worker_gpus: float = 0) -> None:
+    configure_worker_visibility(worker_gpus)
     if ray.is_initialized():
         return
     try:
@@ -1146,18 +1223,15 @@ def live_ray_node_ids() -> list[str]:
     return node_ids
 
 
-def make_conversion_actor():
-    return ray.remote(
-        num_cpus=0,
-        num_gpus=0,
-        runtime_env={
-            "env_vars": {
-                "PYTHONUNBUFFERED": "1",
-                "RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO": "0",
-                "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-            }
-        },
-    )(ConversionWorker)
+def conversion_worker_options(worker_cpus: float, worker_gpus: float) -> dict[str, Any]:
+    environment = {"PYTHONUNBUFFERED": "1"}
+    if not worker_gpus:
+        environment.update(RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO="0", RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES="1")
+    return dict(num_cpus=worker_cpus, num_gpus=worker_gpus, runtime_env={"env_vars": environment})
+
+
+def make_conversion_actor(worker_cpus: float = 0, worker_gpus: float = 0):
+    return ray.remote(**conversion_worker_options(worker_cpus, worker_gpus))(ConversionWorker)
 
 
 def collect_ray_results(
@@ -1172,12 +1246,14 @@ def collect_ray_results(
     metadata_ref: Any,
     progress: bool,
     progress_interval_seconds: float,
+    worker_cpus: float = 0,
+    worker_gpus: float = 0,
 ) -> list[TaskResult]:
     worker_count = min(concurrency, len(tasks))
     if worker_count < 1:
         return []
 
-    worker_cls = make_conversion_actor()
+    worker_cls = make_conversion_actor(worker_cpus, worker_gpus)
     node_ids = live_ray_node_ids()
     workers = []
     for actor_id in range(worker_count):
@@ -1195,6 +1271,13 @@ def collect_ray_results(
                 metadata_ref,
             )
         )
+
+    if worker_gpus:
+        placements = ray.get([worker.placement.remote() for worker in workers])
+        if any(row["device_count"] != 1 or row["cuda_device_id"] != 0 for row in placements):
+            raise RuntimeError("Managed export workers must see exactly their assigned GPU")
+        with open(os.path.join(os.path.dirname(staging_dir), "conversion-workers.json"), "w") as stream:
+            json.dump(placements, stream, indent=2)
 
     pending: dict[Any, int] = {}
     submitted = 0
@@ -1216,6 +1299,24 @@ def collect_ray_results(
         worker_idx = pending.pop(ready_ref)
         result = ray.get(ready_ref)
         results.append(result)
+        if worker_gpus:
+            metrics = {
+                name: getattr(result, name)
+                for name in (
+                    "task_id",
+                    "actor_id",
+                    "node",
+                    "pid",
+                    "source_bytes",
+                    "output_bytes",
+                    "prepare_seconds",
+                    "quantize_seconds",
+                    "write_seconds",
+                )
+            }
+            metrics["completed_at"] = time.time()
+            with open(os.path.join(os.path.dirname(staging_dir), "conversion-task-metrics.jsonl"), "a") as stream:
+                stream.write(json.dumps(metrics) + "\n")
         progress_reporter.complete(result)
         if not progress:
             print(
@@ -1282,9 +1383,26 @@ def prepare_output_dir(output_dir: str, force: bool) -> str:
 
 
 def load_megatron_args(input_dir: str, model_name_override: str | None, vocab_size: int | None) -> tuple[Any, str]:
-    megatron_args = argparse.Namespace(
-        **vars(torch.load(os.path.join(input_dir, "common.pt"), weights_only=False)["args"])
-    )
+    common_path = Path(input_dir) / "common.pt"
+    if common_path.is_file():
+        common = torch.load(common_path, map_location="cpu", weights_only=False)
+    else:
+        metadata = WrappedStorageReader(input_dir).read_metadata()
+        common_entries = [value for key, value in metadata.storage_data.items() if key.fqn == "common_state/shard_0_1"]
+        if len(common_entries) != 1:
+            raise ValueError("Expected one embedded native common_state or a legacy common.pt")
+        entry = common_entries[0]
+        if getattr(entry, "transform_descriptors", None):
+            raise ValueError("Transformed embedded common-state storage is unsupported")
+        with (Path(input_dir) / entry.relative_path).open("rb") as stream:
+            stream.seek(entry.offset)
+            payload = stream.read(entry.length)
+        common = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=False)
+        if isinstance(common, io.BytesIO):
+            common.seek(0)
+            common = torch.load(common, map_location="cpu", weights_only=False)
+        common = common[0]
+    megatron_args = argparse.Namespace(**vars(common["args"]))
     model_name = model_name_override or getattr(megatron_args, "original_hf_model_name", None)
     if model_name is None:
         raise ValueError("Model name is required when common.pt does not include original_hf_model_name")
@@ -1310,8 +1428,8 @@ def convert_torch_dist_to_hf_ray(args: Args) -> str:
     if args.origin_hf_dir is not None:
         reject_cloud_path(args.origin_hf_dir, "origin_hf_dir")
     common_pt = os.path.join(args.input_dir, "common.pt")
-    if not os.path.exists(common_pt):
-        raise FileNotFoundError(f"Expected {common_pt}")
+    if not os.path.exists(common_pt) and not os.path.exists(os.path.join(args.input_dir, ".metadata")):
+        raise FileNotFoundError(f"Expected native DCP metadata or {common_pt}")
 
     hf_config = load_hf_config(args.origin_hf_dir)
     vocab_size = get_hf_vocab_size(hf_config)
@@ -1327,9 +1445,11 @@ def convert_torch_dist_to_hf_ray(args: Args) -> str:
         raise ValueError("No checkpoint tensor tasks were planned")
 
     staging_dir = prepare_output_dir(args.output_dir, args.force)
-    initialize_ray()
+    initialize_ray(args.worker_gpus)
     metadata_ref = ray.put(metadata)
-    conversion_args = _make_conversion_args(args=args, megatron_args=megatron_args)
+    conversion_args = _make_conversion_args(
+        args=args, megatron_args=megatron_args, quantization_config=quantization_config
+    )
     task_results = collect_ray_results(
         tasks,
         args.input_dir,
@@ -1342,13 +1462,17 @@ def convert_torch_dist_to_hf_ray(args: Args) -> str:
         metadata_ref,
         args.progress,
         args.progress_interval_seconds,
+        worker_cpus=args.worker_cpus,
+        worker_gpus=args.worker_gpus,
     )
     finalize_output(staging_dir, args.output_dir, args.origin_hf_dir, task_results)
     return args.output_dir
 
 
-def _make_conversion_args(*, args: Args, megatron_args: argparse.Namespace) -> argparse.Namespace:
-    hf_checkpoint = getattr(megatron_args, "hf_checkpoint", None)
+def _make_conversion_args(
+    *, args: Args, megatron_args: argparse.Namespace, quantization_config: dict[str, Any] | None = None
+) -> argparse.Namespace:
+    hf_checkpoint = getattr(megatron_args, "hf_checkpoint", None) or args.origin_hf_dir
     sglang_base_args = {
         name: value
         for name in ["moe_runner_backend", "moe_a2a_backend"]
@@ -1370,6 +1494,12 @@ def _make_conversion_args(*, args: Args, megatron_args: argparse.Namespace) -> a
             else getattr(megatron_args, "extra_high_precision_layers_megatron", None)
         ),
         sglang=SglangConfig(models=[], base_args=sglang_base_args),
+        device=args.device,
+        packed_weight_basenames=(
+            get_packed_weight_basenames(args.origin_hf_dir)
+            if quantization_config is not None and quantization_config.get("quant_method") == "compressed-tensors"
+            else None
+        ),
     )
 
 
@@ -1379,6 +1509,9 @@ def parse_args() -> Args:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--origin-hf-dir", default=None)
     parser.add_argument("--model-name", default=None)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--worker-cpus", type=float, default=0)
+    parser.add_argument("--worker-gpus", type=float, default=0)
     parser.add_argument("--moe-runner-backend", default=None)
     parser.add_argument("--moe-a2a-backend", default=None)
     parser.add_argument("--extra-high-precision-layers-megatron", nargs="*", default=None)
@@ -1397,6 +1530,9 @@ def parse_args() -> Args:
         output_dir=ns.output_dir,
         origin_hf_dir=ns.origin_hf_dir,
         model_name=ns.model_name,
+        device=ns.device,
+        worker_cpus=ns.worker_cpus,
+        worker_gpus=ns.worker_gpus,
         moe_runner_backend=ns.moe_runner_backend,
         moe_a2a_backend=ns.moe_a2a_backend,
         extra_high_precision_layers_megatron=ns.extra_high_precision_layers_megatron,

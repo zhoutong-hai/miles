@@ -14,6 +14,7 @@ from sglang.srt.server_args import ServerArgs
 
 import miles.backends.sglang_utils.arguments as sglang_arguments
 from miles.backends.sglang_utils.arguments import add_sglang_arguments, collect_eval_sglang_overrides, validate_args
+from miles.backends.sglang_utils.sglang_config import _extract_base_args
 from miles.utils.arguments import parse_args
 from miles.utils.workers.argv_utils import _record_field_names
 
@@ -25,6 +26,12 @@ def _sglang_flags() -> set[str]:
 
 def _parse_sglang_args(argv: list[str]) -> argparse.Namespace:
     return add_sglang_arguments(argparse.ArgumentParser()).parse_args(argv)
+
+
+@pytest.mark.parametrize("encoding", ["base64_int32", "zstd"])
+def test_r3_encoding_reaches_the_engine_base_args(encoding):
+    args = _parse_sglang_args(["--sglang-routed-experts-encoding", encoding])
+    assert _extract_base_args(args)["routed_experts_encoding"] == encoding
 
 
 class TestSglangModelRoutersDefault:

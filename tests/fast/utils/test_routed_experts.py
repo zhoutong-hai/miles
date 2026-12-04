@@ -23,9 +23,9 @@ def _payload(rows):
     return _ENCODER.encode(rows)
 
 
-@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32])
-def test_decode_keeps_the_captured_dtype(dtype):
-    rows = _routing(9, dtype=dtype)
+@pytest.mark.parametrize("num_experts,dtype", [(128, np.uint8), (896, np.int16), (40000, np.int32)])
+def test_decode_keeps_the_captured_dtype(num_experts, dtype):
+    rows = _routing(9, dtype=dtype, num_experts=num_experts)
     out = decode_routed_experts(_payload(rows), 9, 3)
     assert out.dtype == dtype
     np.testing.assert_array_equal(out, rows)
